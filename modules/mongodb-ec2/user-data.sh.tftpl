@@ -1,0 +1,253 @@
+#!/bin/bash
+
+set -euo pipefail
+
+########################################
+# Variables
+########################################
+
+MONGODB_VERSION="${mongodb_version}"
+MONGODB_PORT="${mongodb_port}"
+MONGODB_BIND_IP="${mongodb_bind_ip}"
+MONGODB_DATA_PATH="${mongodb_data_path}"
+MONGODB_LOG_PATH="${mongodb_log_path}"
+
+ENABLE_AUTH="${enable_mongodb_authentication}"
+MONGODB_ADMIN_USERNAME="${mongodb_admin_username}"
+MONGODB_ADMIN_PASSWORD="${mongodb_admin_password}"
+
+ENABLE_DATA_VOLUME="${enable_data_volume}"
+DATA_VOLUME_DEVICE="${data_volume_device_name}"
+
+########################################
+# Logging
+########################################
+
+exec > >(tee /var/log/mongodb-user-data.log | logger -t mongodb-user-data -s 2>/dev/console) 2>&1
+
+echo "Starting MongoDB installation..."
+
+########################################
+# Update Operating System
+########################################
+
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update -y
+
+apt-get install -y \
+  curl \
+  gnupg \
+  ca-certificates \
+  lsb-release \
+  xfsprogs
+
+########################################
+# Install MongoDB Repository Key
+########################################
+
+install -m 0755 -d /etc/apt/keyrings
+
+curl -fsSL \
+  "https://pgp.mongodb.com/server-${mongodb_version}.asc" \
+  | gpg --dearmor \
+  --yes \
+  -o /etc/apt/keyrings/mongodb-server-${mongodb_version}.gpg
+
+########################################
+# Configure MongoDB Repository
+########################################
+
+UBUNTU_CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+
+echo \
+  "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/mongodb-server-${mongodb_version}.gpg] https://repo.mongodb.org/apt/ubuntu $${UBUNTU_CODENAME}/mongodb-org/${mongodb_version} multiverse" \
+  > /etc/apt/sources.list.d/mongodb-org-${mongodb_version}.list
+
+apt-get update -y
+
+########################################
+# Install MongoDB
+########################################
+
+apt-get install -y mongodb-org
+
+########################################
+# Stop MongoDB Before Storage Setup
+########################################
+
+systemctl stop mongod || true
+
+########################################
+# Configure Dedicated MongoDB Data Disk
+########################################
+
+if [ "$ENABLE_DATA_VOLUME" = "true" ]; then
+
+  echo "Waiting for MongoDB EBS data volume..."
+
+  DEVICE=""
+
+  for attempt in $(seq 1 60); do
+
+    if [ -b "$DATA_VOLUME_DEVICE" ]; then
+      DEVICE="$DATA_VOLUME_DEVICE"
+      break
+    fi
+
+    NVME_DEVICE="$(readlink -f /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_* 2>/dev/null | tail -n 1 || true)"
+
+    if [ -n "$NVME_DEVICE" ] && [ -b "$NVME_DEVICE" ]; then
+      DEVICE="$NVME_DEVICE"
+      break
+    fi
+
+    sleep 5
+  done
+
+  if [ -z "$DEVICE" ]; then
+    echo "MongoDB data volume was not detected."
+    exit 1
+  fi
+
+  echo "MongoDB data device detected: $DEVICE"
+
+  ########################################
+  # Create XFS Filesystem If Required
+  ########################################
+
+  FILESYSTEM_TYPE="$(blkid -o value -s TYPE "$DEVICE" || true)"
+
+  if [ -z "$FILESYSTEM_TYPE" ]; then
+    mkfs.xfs "$DEVICE"
+  fi
+
+  ########################################
+  # Mount MongoDB Data Volume
+  ########################################
+
+  mkdir -p "$MONGODB_DATA_PATH"
+
+  UUID="$(blkid -s UUID -o value "$DEVICE")"
+
+  if ! grep -q "UUID=$UUID" /etc/fstab; then
+    echo "UUID=$UUID $MONGODB_DATA_PATH xfs defaults,nofail 0 2" >> /etc/fstab
+  fi
+
+  mount "$MONGODB_DATA_PATH" || mount -a
+
+fi
+
+########################################
+# MongoDB Directories
+########################################
+
+mkdir -p "$MONGODB_DATA_PATH"
+mkdir -p "$(dirname "$MONGODB_LOG_PATH")"
+
+chown -R mongodb:mongodb "$MONGODB_DATA_PATH"
+chown -R mongodb:mongodb "$(dirname "$MONGODB_LOG_PATH")"
+
+chmod 0750 "$MONGODB_DATA_PATH"
+
+########################################
+# MongoDB Configuration
+########################################
+
+cat > /etc/mongod.conf <<EOF
+storage:
+  dbPath: $MONGODB_DATA_PATH
+
+systemLog:
+  destination: file
+  logAppend: true
+  path: $MONGODB_LOG_PATH
+
+net:
+  port: $MONGODB_PORT
+  bindIp: $MONGODB_BIND_IP
+
+processManagement:
+  timeZoneInfo: /usr/share/zoneinfo
+EOF
+
+########################################
+# Start MongoDB Without Authentication
+########################################
+
+systemctl daemon-reload
+systemctl enable mongod
+systemctl restart mongod
+
+########################################
+# Wait for MongoDB
+########################################
+
+for attempt in $(seq 1 30); do
+
+  if mongosh \
+    --quiet \
+    --host 127.0.0.1 \
+    --port "$MONGODB_PORT" \
+    --eval "db.adminCommand('ping')" >/dev/null 2>&1; then
+
+    echo "MongoDB is ready."
+    break
+  fi
+
+  if [ "$attempt" -eq 30 ]; then
+    echo "MongoDB failed to become ready."
+    exit 1
+  fi
+
+  sleep 5
+
+done
+
+########################################
+# Configure MongoDB Authentication
+########################################
+
+if [ "$ENABLE_AUTH" = "true" ]; then
+
+  echo "Creating MongoDB administrative user..."
+
+  mongosh \
+    --quiet \
+    --host 127.0.0.1 \
+    --port "$MONGODB_PORT" \
+    admin <<EOF
+db.createUser({
+  user: "$MONGODB_ADMIN_USERNAME",
+  pwd: "$MONGODB_ADMIN_PASSWORD",
+  roles: [
+    {
+      role: "root",
+      db: "admin"
+    }
+  ]
+})
+EOF
+
+  ########################################
+  # Enable Authorization
+  ########################################
+
+  cat >> /etc/mongod.conf <<EOF
+
+security:
+  authorization: enabled
+EOF
+
+  systemctl restart mongod
+
+fi
+
+########################################
+# Final Service Check
+########################################
+
+systemctl is-enabled mongod
+systemctl is-active mongod
+
+echo "MongoDB installation completed successfully."

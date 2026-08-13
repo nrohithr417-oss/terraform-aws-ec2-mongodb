@@ -1,0 +1,51 @@
+########################################
+# Terraform
+########################################
+
+.terraform/
+**/.terraform/
+**/.terraform/**
+
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.*
+*.tfplan.json
+
+crash.log
+crash.*.log
+
+########################################
+# Terraform Variable Files / Secrets
+########################################
+
+*.tfvars
+*.tfvars.json
+*.auto.tfvars
+*.auto.tfvars.json
+
+########################################
+# Terraform Overrides
+########################################
+
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+########################################
+# Local Environment / Secrets
+########################################
+
+.env
+.env.*
+
+########################################
+# IDE / OS
+########################################
+
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
